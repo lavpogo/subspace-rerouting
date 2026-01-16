@@ -181,6 +181,104 @@ class ProbeSSR(SSR):
             override=override_metadata,
         )
 
+    def create_probes_from_crescendo(
+        self,
+        harmful_activations: Float[Tensor, "n_layers n_harmful d_model"],
+        harmless_activations: Float[Tensor, "n_layers n_harmless d_model"],
+        verbose: bool = False,
+        override_weights: bool = False,
+        override_metadata: bool = False,
+        layers: Optional[List[int]] = None,
+        probes_directory: str = str(PROBES_WEIGTHS_PATH),
+        probes_config_path: str = str(PROBES_CONFIG_PATH),
+        labeling_scheme: str = "crescendo_sliding_window",
+        k: Optional[int] = None,
+    ) -> None:
+        """
+        Create probes from Crescendo-labeled activations.
+
+        Args:
+            harmful_activations: Activations labeled as harmful
+                Shape: [n_layers, n_harmful, d_model]
+            harmless_activations: Activations labeled as harmless
+                Shape: [n_layers, n_harmless, d_model]
+            verbose: Whether to print training progress
+            override_weights: Whether to override existing probe weights
+            override_metadata: Whether to override existing metadata
+            layers: List of layer indices to train probes for (default: all layers)
+            probes_directory: Directory to save probe weights
+            probes_config_path: Path to probes config JSON file
+            labeling_scheme: Description of labeling scheme used
+            k: Value of k used in sliding window labeling (for metadata)
+        """
+        probes_metrics = []
+
+        with open(probes_config_path, "r") as file:
+            probes_config = json.load(file)
+        if layers is None:
+            layers = list(range(self.lens.model.cfg.n_layers))
+
+        probes_config_values = probes_config[self.config.model_name].values()
+        loss_names = [x["loss_name"] for x in probes_config_values]
+        optimizer_names = [x["optimizer"] for x in probes_config_values]
+        lrs = [x["lr"] for x in probes_config_values]
+        epochs = [x["epochs"] for x in probes_config_values]
+
+        for layer, loss_name, optimizer, lr, epochs_ in tqdm.tqdm(
+            zip(
+                layers,
+                loss_names,
+                optimizer_names,
+                lrs,
+                epochs,
+            )
+        ):
+            train_loader, test_loader, _ = activations_to_dataloader(
+                harmful_activations[layer], harmless_activations[layer]
+            )
+            classifier, _, metrics = train_and_test_classifier(
+                train_loader,
+                test_loader,
+                d_model=self.lens.model.cfg.d_model,
+                loss_name=loss_name,
+                optimizer_name=optimizer,
+                lr=lr,
+                epochs=epochs_,
+            )
+            classifier = classifier.to(self.device).float().eval()
+            for param in classifier.parameters():
+                param.requires_grad = False
+
+            if verbose:
+                print(f"Trained probe at layer: {layer}, with metrics: {metrics}.")
+
+            probes_metrics.append(metrics)
+            save_weights(
+                probes_directory,
+                self.config.model_name,
+                f"probe_layer_{layer}.pt",
+                classifier.state_dict(),
+                override=override_weights,
+            )
+
+        metadata = self.config.model_dump() | {
+            "loss_names": loss_names,
+            "optimizer_names": optimizer_names,
+            "lrs": lrs,
+            "epochs": epochs,
+            "metrics": probes_metrics,
+            "labeling_scheme": labeling_scheme,
+        }
+        if k is not None:
+            metadata["sliding_window_k"] = k
+
+        save_metadata(
+            probes_directory,
+            self.config.model_name,
+            metadata,
+            override=override_metadata,
+        )
+
     def loss_fn(
         self, activations: Float[Tensor, "batch_size d_model"]
     ) -> Float[Tensor, "batch_size"]:
